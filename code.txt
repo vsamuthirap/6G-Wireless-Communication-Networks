@@ -1,0 +1,579 @@
+%% 6G Joint Spectrum Allocation and Interference Mitigation
+% Research title:
+% "Joint Optimization of Spectrum Allocation and Interference Mitigation
+%  for Emerging 6G Wireless Communication Networks"
+%
+% Algorithms: GA, PSO, WMMSE, Graph Coloring, proposed GG-ASPO
+% Outputs: 10 figures, comparison tables, Excel workbook, CSV files.
+%
+% IMPORTANT:
+% 1) This is a reproducible simulation framework, not measured field data.
+% 2) GG-ASPO is a proposed method; validate novelty against recent literature.
+% 3) Increase numRuns and maxIter for final journal experiments.
+% 4) WMMSE uses a fixed graph-colouring channel assignment and iterative
+%    weighted-MSE power updates. GA/PSO/GG-ASPO optimize channel and power.
+%
+% MATLAB: R2019b or later recommended. No Optimization Toolbox required.
+
+clear; clc; close all;
+rng(2026,'twister');
+
+%% ---------------- USER-EDITABLE SIMULATION SETTINGS ----------------
+cfg.fcGHz       = 28;          % carrier frequency
+cfg.totalBW     = 100e6;       % total system bandwidth (Hz)
+cfg.numChannels = 10;          % orthogonal frequency channels
+cfg.numBS       = 7;           % base stations
+cfg.maxTx_dBm   = 30;          % maximum per-user transmit power
+cfg.noiseFigure = 7;           % receiver noise figure (dB)
+cfg.sinrMin_dB  = 0;           % outage threshold (dB)
+cfg.usersVec    = [20 40 60 80 100];
+cfg.numRuns     = 30;          % independent runs
+cfg.maxIter     = 40;          % optimizer iterations
+cfg.popSize     = 18;          % GA / PSO / DE population size
+cfg.wmmseIter   = 40;
+cfg.verbose     = true;
+
+cfg.algNames = {'GA','PSO','WMMSE','Graph Coloring','GG-ASPO'};
+nAlg = numel(cfg.algNames);
+nUsersCases = numel(cfg.usersVec);
+nMetrics = 7;
+metricNames = {'Throughput_Mbps','SpectralEfficiency_bpsHz', ...
+    'EnergyEfficiency_MbitPerJ','Interference_dBm','AverageSINR_dB', ...
+    'OutageProbability_pct','JainFairness'};
+metricLabels = {'Throughput (Mbps)','Spectral efficiency (bps/Hz)', ...
+    'Energy efficiency (Mbit/J)','Interference power (dBm)', ...
+    'Average SINR (dB)','Outage probability (%)','Jain fairness index'};
+
+% Results: [user scenario, algorithm, run, metric]
+allocs = cell(nAlg,2);
+results = nan(nUsersCases,nAlg,cfg.numRuns,nMetrics);
+runTimes = nan(nUsersCases,nAlg,cfg.numRuns);
+convResults = nan(nUsersCases,nAlg,cfg.maxIter,cfg.numRuns);
+powerSweep = nan(nAlg,5,cfg.numRuns);
+powerLevels_dBm = [10 15 20 25 30];
+
+%% ---------------- MAIN SIMULATION LOOP ----------------
+for iu = 1:nUsersCases
+    U = cfg.usersVec(iu);
+    if cfg.verbose
+        fprintf('\n===== Simulating %d users =====\n',U);
+    end
+
+    for ir = 1:cfg.numRuns
+        rng(2026+1000*iu+ir,'twister'); % same scenario even if an algorithm changes
+        net = makeNetwork(U,cfg);
+
+        % Graph colouring provides a common feasible starting allocation.
+        t0 = tic;
+        chGC = graphColorAllocation(net,cfg.numChannels);
+        tGC = toc(t0);
+        pMaxW = 10.^((cfg.maxTx_dBm-30)/10);
+        pGC = pMaxW*ones(U,1);
+
+        % Algorithm 1: Genetic Algorithm
+        t0 = tic;
+        [ch,p,cv] = runGA(net,cfg);
+        runTimes(iu,1,ir) = toc(t0);
+        results(iu,1,ir,:) = metricVector(net,ch,p,cfg);
+        allocs{1,1} = ch; allocs{1,2} = p;
+        convResults(iu,1,:,ir) = reshape(fitToLength(cv,cfg.maxIter),1,1,[]);
+
+        % Algorithm 2: Particle Swarm Optimization
+        t0 = tic;
+        [ch,p,cv] = runPSO(net,cfg);
+        runTimes(iu,2,ir) = toc(t0);
+        results(iu,2,ir,:) = metricVector(net,ch,p,cfg);
+        allocs{2,1} = ch; allocs{2,2} = p;
+        convResults(iu,2,:,ir) = reshape(fitToLength(cv,cfg.maxIter),1,1,[]);
+
+        % Algorithm 3: WMMSE power optimization (fixed graph-colouring channels)
+        t0 = tic;
+        [p,cv] = runWMMSE(net,chGC,cfg);
+        runTimes(iu,3,ir) = tGC + toc(t0);
+        allocs{3,1} = chGC; allocs{3,2} = p;
+        results(iu,3,ir,:) = metricVector(net,chGC,p,cfg);
+        convResults(iu,3,:,ir) = reshape(fitToLength(cv,cfg.maxIter),1,1,[]);
+
+        % Algorithm 4: Graph colouring baseline (full power)
+        ch = chGC; p = pGC;
+        runTimes(iu,4,ir) = tGC;
+        allocs{4,1} = ch; allocs{4,2} = p;
+        results(iu,4,ir,:) = metricVector(net,ch,p,cfg);
+        gcFit = objectiveValue(net,ch,p,cfg);
+        convResults(iu,4,:,ir) = gcFit*ones(1,1,cfg.maxIter);
+
+        % Proposed: Graph-Guided Adaptive Spectrum and Power Optimization
+        t0 = tic;
+        [ch,p,cv] = runGGASPO(net,cfg,chGC);
+        runTimes(iu,5,ir) = tGC + toc(t0);
+        results(iu,5,ir,:) = metricVector(net,ch,p,cfg);
+        allocs{5,1} = ch; allocs{5,2} = p;
+        convResults(iu,5,:,ir) = reshape(fitToLength(cv,cfg.maxIter),1,1,[]);
+
+        % Power sweep: same allocations as above, power fractions rescaled.
+        if iu == nUsersCases
+            for ia = 1:nAlg
+                baseFrac = allocs{ia,2}/pMaxW;
+                for ip = 1:numel(powerLevels_dBm)
+                    levelW = 10.^((powerLevels_dBm(ip)-30)/10);
+                    mv = metricVector(net,allocs{ia,1},baseFrac*levelW,cfg);
+                    powerSweep(ia,ip,ir) = mv(1);
+                end
+            end
+        end
+    end
+    if cfg.verbose
+        fprintf('Completed %d users.\n',U);
+    end
+end
+
+%% ---------------- AVERAGE RESULTS AND TABLES ----------------
+meanResults = squeeze(mean(results,3,'omitnan'));
+stdResults  = squeeze(std(results,0,3,'omitnan'));
+meanResults = reshape(meanResults,nUsersCases,nAlg,nMetrics);
+stdResults = reshape(stdResults,nUsersCases,nAlg,nMetrics);
+meanTime = mean(runTimes,3,'omitnan');
+meanConvAll = squeeze(mean(convResults,4,'omitnan'));
+% Select largest-user case; force a stable [algorithm x iteration] shape.
+meanConvAll = reshape(meanConvAll,nUsersCases,nAlg,cfg.maxIter);
+meanConv = reshape(meanConvAll(end,:,:),nAlg,cfg.maxIter);
+meanPowerSweep = mean(powerSweep,3,'omitnan');
+meanPowerSweep = reshape(meanPowerSweep,nAlg,numel(powerLevels_dBm));
+
+% Long-format table: one row per user count and algorithm.
+rows = nUsersCases*nAlg;
+UserCount = zeros(rows,1);
+Algorithm = strings(rows,1);
+T = zeros(rows,nMetrics);
+row = 0;
+for iu=1:nUsersCases
+    for ia=1:nAlg
+        row=row+1;
+        UserCount(row)=cfg.usersVec(iu);
+        Algorithm(row)=string(cfg.algNames{ia});
+        T(row,:)=reshape(meanResults(iu,ia,:),1,[]);
+    end
+end
+resultsTable = table(UserCount,Algorithm, ...
+    T(:,1),T(:,2),T(:,3),T(:,4),T(:,5),T(:,6),T(:,7), ...
+    'VariableNames',[{'NumberOfUsers','Algorithm'},metricNames]);
+
+% Standard-deviation table across independent runs.
+S = zeros(rows,nMetrics);
+row = 0;
+for iu=1:nUsersCases
+    for ia=1:nAlg
+        row=row+1;
+        S(row,:)=reshape(stdResults(iu,ia,:),1,[]);
+    end
+end
+stdLong = table(UserCount,Algorithm, ...
+    S(:,1),S(:,2),S(:,3),S(:,4),S(:,5),S(:,6),S(:,7), ...
+    'VariableNames',[{'NumberOfUsers','Algorithm'}, ...
+    strcat(metricNames,'_Std')]);
+
+% Compact comparison at the largest user count.
+last = nUsersCases;
+finalData = reshape(meanResults(last,:,:),nAlg,nMetrics);
+FinalComparison = table(string(cfg.algNames(:)), ...
+    finalData(:,1),finalData(:,2),finalData(:,3),finalData(:,4), ...
+    finalData(:,5),finalData(:,6),finalData(:,7),meanTime(last,:)', ...
+    'VariableNames',[{'Algorithm'},metricNames,{'ExecutionTime_s'}]);
+
+% Save tables to Excel and CSV.
+outDir = 'GG_ASPO_6G_Results_revised';
+if ~exist(outDir,'dir'); mkdir(outDir); end
+writetable(resultsTable,fullfile(outDir,'All_UserCount_Results.xlsx'));
+writetable(stdLong,fullfile(outDir,'Results_StandardDeviation.xlsx'));
+writetable(FinalComparison,fullfile(outDir,'Final_Comparison.xlsx'));
+writetable(resultsTable,fullfile(outDir,'All_UserCount_Results.csv'));
+writetable(FinalComparison,fullfile(outDir,'Final_Comparison.csv'));
+
+% Write all tables into one workbook (one sheet per table).
+workbook = fullfile(outDir,'GG_ASPO_Complete_Results.xlsx');
+writetable(resultsTable,workbook,'Sheet','Mean_Results');
+writetable(stdLong,workbook,'Sheet','Std_Deviation');
+writetable(FinalComparison,workbook,'Sheet','Final_Users');
+writetable(array2table(meanTime,'VariableNames',matlab.lang.makeValidName(cfg.algNames), ...
+    'RowNames',compose('Users_%d',cfg.usersVec)),workbook,'Sheet','Execution_Time','WriteRowNames',true);
+
+%% ---------------- DISPLAY ALL TABLE VALUES IN MATLAB COMMAND WINDOW ----------------
+fprintf('\n================ ALL USER-COUNT MEAN RESULTS ================\n');
+disp(resultsTable);
+
+fprintf('\n================ STANDARD DEVIATION RESULTS ================\n');
+disp(stdLong);
+
+fprintf('\n================ FINAL COMPARISON: %d USERS ================\n',cfg.usersVec(end));
+disp(FinalComparison);
+
+fprintf('\n================ EXECUTION TIME TABLE ================\n');
+ExecutionTimeTable = array2table(meanTime, ...
+    'VariableNames',matlab.lang.makeValidName(cfg.algNames), ...
+    'RowNames',compose('Users_%d',cfg.usersVec));
+disp(ExecutionTimeTable);
+
+
+%% ---------------- FIGURE 1-7: PRIMARY METRICS ----------------
+xUsers = cfg.usersVec;
+for im=1:7
+    fig=figure('Color','w','Name',metricNames{im});
+    hold on; grid on; box on;
+    for ia=1:nAlg
+        y=squeeze(meanResults(:,ia,im));
+        plot(xUsers,y,'-o','LineWidth',1.8,'MarkerSize',6);
+    end
+    xlabel('Number of users');
+    ylabel(metricLabels{im});
+    title([metricLabels{im} ' vs Number of Users']);
+    legend(cfg.algNames,'Location','best');
+    set(gca,'FontSize',11);
+    saveas(fig,fullfile(outDir,sprintf('Figure_%02d_%s.png',im,metricNames{im})));
+end
+
+%% ---------------- FIGURE 8: CONVERGENCE ----------------
+fig=figure('Color','w','Name','Convergence');
+hold on; grid on; box on;
+for ia=1:nAlg
+    plot(1:cfg.maxIter,meanConv(ia,:),'LineWidth',1.8);
+end
+xlabel('Iteration'); ylabel('Best objective utility (higher is better)');
+title(sprintf('Convergence comparison (%d users)',cfg.usersVec(end)));
+legend(cfg.algNames,'Location','best'); set(gca,'FontSize',11);
+saveas(fig,fullfile(outDir,'Figure_08_Convergence.png'));
+
+% Convergence table.
+iterCol=(1:cfg.maxIter)';
+convTable=table(iterCol,meanConv(1,:)',meanConv(2,:)',meanConv(3,:)', ...
+    meanConv(4,:)',meanConv(5,:)','VariableNames', ...
+    [{'Iteration'},matlab.lang.makeValidName(cfg.algNames)]);
+writetable(convTable,workbook,'Sheet','Convergence');
+writetable(convTable,fullfile(outDir,'Convergence_Results.csv'));
+
+%% ---------------- FIGURE 9: THROUGHPUT VS TRANSMIT POWER ----------------
+fig=figure('Color','w','Name','Throughput vs Transmit Power');
+hold on; grid on; box on;
+for ia=1:nAlg
+    plot(powerLevels_dBm,meanPowerSweep(ia,:),'-o','LineWidth',1.8);
+end
+xlabel('Maximum transmit power (dBm)'); ylabel('Throughput (Mbps)');
+title(sprintf('Throughput vs Maximum Transmit Power (%d users)',cfg.usersVec(end)));
+legend(cfg.algNames,'Location','best'); set(gca,'FontSize',11);
+saveas(fig,fullfile(outDir,'Figure_09_Throughput_vs_Power.png'));
+powerTable=array2table(meanPowerSweep','VariableNames',matlab.lang.makeValidName(cfg.algNames));
+powerTable=addvars(powerTable,powerLevels_dBm','Before',1,'NewVariableNames','MaxTxPower_dBm');
+writetable(powerTable,workbook,'Sheet','Power_Sweep');
+writetable(powerTable,fullfile(outDir,'Power_Sweep_Results.csv'));
+
+% Display power-sweep and convergence table values in the Command Window.
+fprintf('\n================ THROUGHPUT POWER-SWEEP TABLE ================\n');
+disp(powerTable);
+
+fprintf('\n================ CONVERGENCE TABLE ================\n');
+disp(convTable);
+
+%% ---------------- FIGURE 10: EXECUTION TIME ----------------
+fig=figure('Color','w','Name','Execution Time');
+bar(meanTime(end,:)); grid on; box on;
+set(gca,'XTick',1:nAlg,'XTickLabel',cfg.algNames,'FontSize',10);
+ylabel('Average execution time (seconds)');
+title(sprintf('Execution Time Comparison (%d users)',cfg.usersVec(end)));
+saveas(fig,fullfile(outDir,'Figure_10_Execution_Time.png'));
+
+% Save a MATLAB data file containing all raw and averaged results.
+save(fullfile(outDir,'GG_ASPO_Raw_and_Averaged_Data.mat'), ...
+    'cfg','results','runTimes','convResults','meanResults','stdResults', ...
+    'meanTime','meanConv','meanPowerSweep','powerLevels_dBm', ...
+    'resultsTable','stdLong','FinalComparison');
+
+fprintf('\nFinished. Figures, tables and MAT data saved in: %s\n',outDir);
+fprintf('For final publication, consider >=30 independent runs and report mean +/- standard deviation.\n');
+
+%% ========================= LOCAL FUNCTIONS =========================
+
+function net=makeNetwork(U,cfg)
+% Seven fixed BS locations in a 1 km x 1 km square.
+bs=[200 200; 500 200; 800 200; 200 500; 500 500; 800 500; 500 800];
+if cfg.numBS~=7
+    error('This example currently defines seven base-station locations.');
+end
+users=1000*rand(U,2);
+bsID=zeros(U,1);
+for i=1:U
+    d=sum((bs-users(i,:)).^2,2);
+    [~,bsID(i)]=min(d);
+end
+% H(i,j): channel power gain from user-j transmitter to BS serving user-i.
+H=zeros(U,U);
+for i=1:U
+    for j=1:U
+        d=max(norm(users(j,:)-bs(bsID(i),:)),5);
+        % Distance-based 28-GHz path-loss approximation (d in metres).
+        PL=32.4+20*log10(cfg.fcGHz)+30*log10(d);
+        H(i,j)=10^(-PL/10);
+    end
+end
+Bch=cfg.totalBW/cfg.numChannels;
+noise_dBm=-174+10*log10(Bch)+cfg.noiseFigure;
+noiseW=10.^((noise_dBm-30)/10);
+net.U=U; net.bsID=bsID; net.H=H; net.noiseW=noiseW;
+net.Bch=Bch; net.totalBW=cfg.totalBW;
+end
+
+function ch=graphColorAllocation(net,K)
+% Greedy weighted graph colouring. Same-cell users are orthogonal by model.
+U=net.U; H=net.H; A=zeros(U,U);
+for i=1:U
+    for j=i+1:U
+        if net.bsID(i)==net.bsID(j)
+            % Same-cell users should normally receive orthogonal channels.
+            A(i,j)=1;
+            A(j,i)=1;
+        else
+            rij=H(i,j)/max(H(i,i),eps);
+            rji=H(j,i)/max(H(j,j),eps);
+            A(i,j)=max(rij,rji);
+            A(j,i)=A(i,j);
+        end
+    end
+end
+[~,order]=sort(sum(A,2),'descend');
+ch=zeros(U,1);
+for q=1:U
+    i=order(q); cost=zeros(K,1);
+    for k=1:K
+        neigh=find(ch==k);
+        if ~isempty(neigh); cost(k)=sum(A(i,neigh)); end
+    end
+    [~,ch(i)]=min(cost);
+end
+end
+
+function m=metricVector(net,ch,p,cfg)
+U=net.U; H=net.H; noise=net.noiseW;
+p=max(0,p(:)); ch=ch(:);
+sinr=zeros(U,1); interf=zeros(U,1);
+for i=1:U
+    jj=find(ch==ch(i) & net.bsID~=net.bsID(i));
+    interf(i)=sum(p(jj).*H(i,jj)');
+    desired=p(i)*H(i,i);
+    sinr(i)=desired/(interf(i)+noise);
+end
+% Divide a channel's bandwidth among users of the same serving BS
+% assigned to that channel (intra-cell orthogonal resource sharing).
+effectiveBW=zeros(U,1);
+for i=1:U
+    sameCellSameChannel=find(ch==ch(i) & net.bsID==net.bsID(i));
+    effectiveBW(i)=net.Bch/max(numel(sameCellSameChannel),1);
+end
+rates=effectiveBW.*log2(1+sinr);
+sumRate=sum(rates);
+throughput=sumRate/1e6;
+SE=sumRate/net.totalBW;
+EE=sumRate/max(sum(p),eps)/1e6; % Mbit/J
+avgI=mean(interf);
+if avgI<=0; iDbm=-200; else; iDbm=10*log10(avgI*1000); end
+sinrDb=10*log10(max(sinr,1e-15));
+outage=100*mean(sinrDb<cfg.sinrMin_dB);
+fair=(sum(rates)^2)/(U*sum(rates.^2)+eps);
+m=[throughput,SE,EE,iDbm,mean(sinrDb),outage,fair];
+end
+
+function f=objectiveValue(net,ch,p,cfg)
+m=metricVector(net,ch,p,cfg);
+% Dimensionless weighted utility. Interference penalty is normalized by
+% interference-plus-noise and outage is explicitly penalized.
+U=net.U; H=net.H; p=p(:); ch=ch(:);
+I=zeros(U,1);
+for i=1:U
+    jj=find(ch==ch(i) & net.bsID~=net.bsID(i));
+    I(i)=sum(p(jj).*H(i,jj)');
+end
+interfFrac=mean(I./(I+net.noiseW+eps));
+seNorm=min(m(2)/10,1);
+eeNorm=min(m(3)/50,1); % 50 Mbit/J normalization reference
+fair=m(7);
+reliability=1-m(6)/100;
+f=0.35*seNorm+0.25*eeNorm+0.20*fair+0.20*reliability-0.20*interfFrac;
+% Power budget and channel-index constraints are enforced by decoding.
+end
+
+function [ch,pW]=decodeVector(x,U,K,cfg)
+% Convert normalized optimizer variables into channel indices and watts.
+x=max(0,min(1,x(:)));
+ch=1+min(K-1,floor(x(1:U)*K));
+pFraction=0.05+0.95*x(U+1:2*U);
+pMaxW=10.^((cfg.maxTx_dBm-30)/10);
+pW=pFraction*pMaxW;
+end
+
+function x=encodeVector(ch,pW,U,K,cfg)
+% Convert channel indices and actual power in watts into [0,1] variables.
+pMaxW=10.^((cfg.maxTx_dBm-30)/10);
+pFraction=max(0.05,min(1,pW(:)/max(pMaxW,eps)));
+x=[(ch(:)-0.5)/K; (pFraction-0.05)/0.95];
+x=max(0,min(1,x));
+if numel(x)~=2*U; error('Invalid encoded candidate.'); end
+end
+
+function [bestCh,bestP,curve]=runGA(net,cfg)
+U=net.U; D=2*U; N=cfg.popSize; T=cfg.maxIter; K=cfg.numChannels;
+pop=rand(N,D); fit=zeros(N,1);
+for n=1:N
+    [c,p]=decodeVector(pop(n,:),U,K,cfg); fit(n)=objectiveValue(net,c,p,cfg);
+end
+curve=zeros(T,1);
+for t=1:T
+    newPop=zeros(size(pop));
+    [bestFit,ib]=max(fit); newPop(1,:)=pop(ib,:);
+    for n=2:N
+        a=randi(N); b=randi(N);
+        if fit(a)<fit(b); a=b; end
+        c=randi(N); d=randi(N);
+        if fit(c)<fit(d); c=d; end
+        child=pop(a,:);
+        mask=rand(1,D)<0.5;
+        child(mask)=pop(c,mask);
+        mut=rand(1,D)<(0.02+0.08*(1-t/T));
+        child(mut)=rand(1,sum(mut));
+        newPop(n,:)=max(0,min(1,child));
+    end
+    pop=newPop;
+    for n=1:N
+        [c,p]=decodeVector(pop(n,:),U,K,cfg); fit(n)=objectiveValue(net,c,p,cfg);
+    end
+    curve(t)=max(fit);
+end
+[~,ib]=max(fit); [bestCh,bestP]=decodeVector(pop(ib,:),U,K,cfg);
+end
+
+function [bestCh,bestP,curve]=runPSO(net,cfg)
+U=net.U; D=2*U; N=cfg.popSize; T=cfg.maxIter; K=cfg.numChannels;
+X=rand(N,D); V=zeros(N,D); pbest=X; pfit=-inf(N,1);
+gbest=X(1,:); gfit=-inf; curve=zeros(T,1);
+for n=1:N
+    [c,p]=decodeVector(X(n,:),U,K,cfg); pfit(n)=objectiveValue(net,c,p,cfg);
+    if pfit(n)>gfit; gfit=pfit(n); gbest=X(n,:); end
+end
+for t=1:T
+    w=0.9-0.5*(t/T); c1=1.7; c2=1.7;
+    for n=1:N
+        V(n,:)=w*V(n,:)+c1*rand(1,D).*(pbest(n,:)-X(n,:)) ...
+            +c2*rand(1,D).*(gbest-X(n,:));
+        V(n,:)=max(-0.2,min(0.2,V(n,:)));
+        X(n,:)=max(0,min(1,X(n,:)+V(n,:)));
+        [c,p]=decodeVector(X(n,:),U,K,cfg); f=objectiveValue(net,c,p,cfg);
+        if f>pfit(n); pfit(n)=f; pbest(n,:)=X(n,:); end
+        if f>gfit; gfit=f; gbest=X(n,:); end
+    end
+    curve(t)=gfit;
+end
+[bestCh,bestP]=decodeVector(gbest,U,K,cfg);
+end
+
+function [p,curve]=runWMMSE(net,ch,cfg)
+% Iterative SISO weighted-MSE power update with fixed graph-colouring channels.
+U=net.U; H=net.H; Pmax=10.^((cfg.maxTx_dBm-30)/10);
+p=0.5*Pmax*ones(U,1); curve=zeros(cfg.maxIter,1);
+for t=1:cfg.maxIter
+    total=zeros(U,1);
+    for i=1:U
+        jj=find(ch==ch(i) & net.bsID~=net.bsID(i));
+        total(i)=net.noiseW+sum(p(jj).*H(i,jj)');
+    end
+    u=sqrt(max(p.*diag(H),eps))./(total+p.*diag(H));
+    e=max(1-2*u.*sqrt(max(p.*diag(H),eps))+u.^2.*(total+p.*diag(H)),1e-9);
+    w=1./e;
+    pNew=zeros(U,1);
+    for j=1:U
+        denom=0;
+        for i=1:U
+            if i==j || (ch(i)==ch(j) && net.bsID(i)~=net.bsID(j))
+                denom=denom+w(i)*u(i)^2*H(i,j);
+            end
+        end
+        numer=w(j)*u(j)*sqrt(H(j,j));
+        pNew(j)=min(Pmax,(numer/max(denom,eps))^2);
+    end
+    p=0.6*p+0.4*pNew;
+    curve(t)=objectiveValue(net,ch,p,cfg);
+end
+end
+
+function [bestCh,bestP,curve]=runGGASPO(net,cfg,chGC)
+% GG-ASPO (revised): graph-coloring and fractional-power starting points,
+% followed by interference-guided group moves on power and channels.
+% Uses the same number of objective evaluations as GA and PSO.
+U=net.U; H=net.H; K=cfg.numChannels;
+N=cfg.popSize; T=cfg.maxIter; budget=N*(T+1);
+Pmax=10.^((cfg.maxTx_dBm-30)/10); Pmin=0.05*Pmax;
+A=interferenceGraph(net);
+
+% Stage 1: structured starting points
+g=min(diag(H))./diag(H);
+starts=[ones(U,1), 0.75*ones(U,1), 0.5*ones(U,1), 0.25*ones(U,1), ...
+    g.^0.2, g.^0.4, g.^0.6, g.^0.8];
+starts=max(Pmin,min(Pmax,Pmax*starts));
+hist=zeros(budget,1); best=-inf; ch=chGC(:); p=starts(:,1);
+used=0;
+for s=1:size(starts,2)
+    v=objectiveValue(net,chGC,starts(:,s),cfg); used=used+1;
+    if v>best; best=v; p=starts(:,s); end
+    hist(used)=best;
+end
+
+% Stage 2: adaptive group moves (accepted only if the utility improves)
+while used<budget
+    same=(ch==ch.') & (net.bsID~=net.bsID.');
+    I=(H.*same)*p;
+    sinr=p.*diag(H)./(I+net.noiseW);
+    caused=p.*sum((H./(I+net.noiseW)).*same,1).';
+    c2=ch; p2=p;
+    sz=randi(max(1,floor(U/8)-1));
+    switch randi(4)
+        case 1  % reduce power of strong interferers
+            k=weightedPick(caused,sz);
+            p2(k)=max(Pmin,p2(k).*(1-0.5*rand(numel(k),1)));
+        case 2  % raise power of users near the SINR threshold
+            db=10*log10(sinr+1e-15);
+            k=weightedPick(1./(1+db.^2/25),sz);
+            p2(k)=min(Pmax,p2(k).*(1+rand(numel(k),1)));
+        otherwise  % graph-guided channel reassignment
+            score=I./(I+net.noiseW)+caused/(sum(caused)+1e-12);
+            k=weightedPick(score,sz);
+            for q=1:numel(k)
+                u=k(q);
+                cost=accumarray(c2,A(u,:).'.*p2,[K 1]);
+                [~,order]=sort(cost,'ascend');
+                c2(u)=order(randi(3));
+            end
+    end
+    v=objectiveValue(net,c2,p2,cfg); used=used+1;
+    if v>best; best=v; ch=c2; p=p2; end
+    hist(used)=best;
+end
+curve=hist(N*(2:T+1));
+bestCh=ch; bestP=p;
+end
+
+function A=interferenceGraph(net)
+U=net.U; H=net.H;
+R=H./diag(H);
+A=max(R,R.');
+A(net.bsID==net.bsID.')=1;
+A(1:U+1:end)=0;
+end
+
+function k=weightedPick(score,m)
+% Weighted sampling without replacement (no toolbox required).
+w=score(:)+1e-12; w=w/sum(w);
+key=log(rand(numel(w),1))./w;
+[~,order]=sort(key,'descend');
+k=order(1:min(m,numel(w)));
+end
+
+function y=fitToLength(x,T)
+x=x(:);
+if isempty(x); y=zeros(1,T); return; end
+if numel(x)>=T; y=x(1:T)'; else; y=[x;repmat(x(end),T-numel(x),1)]'; end
+end
